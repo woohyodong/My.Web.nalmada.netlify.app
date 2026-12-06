@@ -173,7 +173,9 @@
     try {
       const yt = await loadPlayerApi();
       if (session !== active) return;
-      const recoverSeek = attempt > 0;
+      // 마지막 복구에서는 iframe을 먼저 준비하고 API로 영상을 로드한다.
+      const loadAfterReady = attempt === 2;
+      const recoverSeek = attempt === 1;
       qs("#goodtv-play").addClass("hidden");
       let started = false;
       let seekingStart = recoverSeek;
@@ -244,8 +246,20 @@
           clearTimeout(readyTimer);
           showPosition();
           timer = setInterval(sync, recoverSeek ? 100 : 250);
+          const hidden = qs("#goodtv-audio-panel").hasClass("hidden");
+          if (loadAfterReady || reuse) {
+            if (loadAfterReady && keepMuted) player.mute();
+            const video = { videoId: clip.videoId, startSeconds: start, endSeconds: end };
+            if (autoplay && !hidden) {
+              readyTimer = setTimeout(retry, 20000);
+              player.loadVideoById(video);
+            } else {
+              player.cueVideoById(video);
+            }
+            return;
+          }
           if (recoverSeek) player.mute();
-          if (qs("#goodtv-audio-panel").hasClass("hidden")) player.pauseVideo?.();
+          if (hidden) player.pauseVideo?.();
           else if (recoverSeek && autoplay) {
             readyTimer = setTimeout(retry, 20000);
             player.playVideo();
@@ -279,8 +293,6 @@
       if (reuse && player) {
         // 다음 권은 이미 재생된 iframe에서 연다. 이전 영상의 늦은 종료는 started가 걸러낸다.
         handlers.onReady();
-        readyTimer = setTimeout(retry, 20000);
-        player.loadVideoById({ videoId: clip.videoId, startSeconds: start, endSeconds: end });
         return;
       }
 
@@ -294,9 +306,13 @@
       }
       readyTimer = setTimeout(retry, 20000);
       player = new yt.Player(host, {
-        host: "https://www.youtube-nocookie.com",
-        width: "100%", height: "210", videoId: clip.videoId,
-        playerVars: { start: recoverSeek ? 0 : start, end, autoplay: autoplay && !recoverSeek ? 1 : 0, playsinline: 1, origin: location.origin },
+        host: loadAfterReady ? "https://www.youtube.com" : "https://www.youtube-nocookie.com",
+        width: "100%", height: "210",
+        ...(loadAfterReady ? {} : { videoId: clip.videoId }),
+        playerVars: {
+          ...(loadAfterReady ? {} : { start: recoverSeek ? 0 : start, end }),
+          autoplay: autoplay && attempt === 0 ? 1 : 0, playsinline: 1, origin: location.origin,
+        },
         events,
       });
     } catch (_) { fail(); }

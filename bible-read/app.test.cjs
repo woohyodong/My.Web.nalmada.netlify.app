@@ -52,6 +52,7 @@ function setup(readings = plan[0].readings) {
       this.end = endSeconds;
       loads.push(videoId);
     }
+    cueVideoById(options) { this.loadVideoById(options); this.playState = 5; }
     getVideoData() { return {video_id: loads.at(-1)}; }
     state(data) { this.playState = data; this.cfg.events.onStateChange({target: this, data}); }
     fail(data) { this.cfg.events.onError({target: this, data}); }
@@ -182,6 +183,21 @@ test("권 전환 직후 HTML5 오류가 나면 현재 장부터 다시 연결하
   h.tick(); assert.equal(next.time,0);
   next.time=1; h.tick(); assert.equal(next.time,2395);
   h.tick(); assert.equal(next.muted,false); assert.equal(h.storage.size,0);
+  await h.end(); await h.end(); await h.end();
+  assert.equal(JSON.parse(h.storage.get("bibleRead:progress:v2")).cycles["1"].completed["1"],true);
+});
+
+test("마지막 복구는 표준 플레이어 준비 후 원래 장의 양 끝 시각으로 로드한다",async()=>{
+  const h=setup(plan[202].readings);
+  await h.open("삿5"); await h.click(); await h.end();
+  const acts=h.loads.at(-1);
+  h.current().fail(5); await h.retry();
+  h.current().ready(); h.current().fail(5); await h.retry();
+  const p=h.current();
+  assert.equal(p.cfg.host,"https://www.youtube.com");
+  assert.equal(p.cfg.videoId,undefined);
+  p.ready(); assert.equal(h.loads.at(-1),acts);
+  assert.equal(p.time,2395); assert.equal(p.end,2755);
   await h.end(); await h.end(); await h.end();
   assert.equal(JSON.parse(h.storage.get("bibleRead:progress:v2")).cycles["1"].completed["1"],true);
 });
