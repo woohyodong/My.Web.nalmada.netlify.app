@@ -2,425 +2,183 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
 const test = require("node:test");
+const { createHash } = require("node:crypto");
 
-const source = fs.readFileSync(__dirname + "/app.js", "utf8");
-const bible = JSON.parse(fs.readFileSync(__dirname + "/../data/bible_db.json", "utf8"));
-const plan = JSON.parse(fs.readFileSync(__dirname + "/data.json", "utf8"));
+const read = (name) => fs.readFileSync(__dirname + "/" + name, "utf8");
+const bible = JSON.parse(read("../data/bible_db.json"));
+const plan = JSON.parse(read("data.json"));
+const source = read("app.js");
 const boot = source.indexOf("  (async () => {", source.indexOf("// 10) Boot"));
-assert.ok(boot > 0, "Keep the application boot out of the isolated playback test");
+assert.ok(boot > 0);
+const catalog = read("goodtv-chapters.js");
+const fixture = catalog + "\n" + source.slice(0, boot) + `
+  Object.assign(globalThis, { openBibleModal, closeBibleModal, bindGoodtvControls,
+    resetGoodtvStateKeepPanel, buildGoodtvDayQueue, buildBibleIndex, versesInRange, chapterClip });
+})();`;
 
 function setup(readings = plan[0].readings) {
-  const listeners = new Map();
-  const timers = [];
-  const played = [];
-  const alerts = [];
-  const storage = new Map();
-  const text = new Map();
-  const classes = new Map();
-  const properties = new Map();
-  const events = new Map();
-  const positions = [];
-  let loads = 0;
-  const audio = {
-    src: "", readyState: 2, isConnected: true, currentTime: 0, loop: false,
-    setAttribute() {},
-    load() { loads++; this.currentTime = 0; },
-    pause() { this.paused = true; },
-    removeAttribute(name) { if (name === "src") this.src = ""; },
-    play() { played.push(this.src); positions.push(this.currentTime); this.paused = false; return Promise.resolve(); },
-    addEventListener(name, callback) {
-      if (!listeners.has(name)) listeners.set(name, []);
-      listeners.get(name).push(callback);
-    },
+  const storage = new Map(), uiValues = new Map(), events = new Map(), players = [];
+  const states = new Map();
+  const ui = (sel) => {
+    if (states.has(sel)) return states.get(sel);
+    const view = { length: 1 };
+    for (const method of ["text", "attr", "prop", "html", "empty", "append", "addClass", "removeClass", "toggleClass", "removeAttr"]) {
+      view[method] = (...args) => {
+        if (method === "text" && !args.length) return uiValues.get(sel);
+        if (method === "text" || method === "html") uiValues.set(sel, args[0]);
+        if (method === "prop" || method === "attr") uiValues.set(sel + ":" + args[0], args[1]);
+        if (method === "removeAttr") uiValues.delete(sel + ":" + args[0]);
+        return view;
+      };
+    }
+    view.hasClass = () => false;
+    view.off = (event) => { events.delete(sel + ":" + event); return view; };
+    view.on = (event, fn) => { events.set(sel + ":" + event, fn); return view; };
+    states.set(sel, view);
+    return view;
   };
-  const ui = (selector) => ({
-    length: 1,
-    text(value) { text.set(selector, value); return this; },
-    html() { return this; }, val() { return this; },
-    addClass(name) { classes.set(selector + ":" + name, true); return this; },
-    removeClass(name) { classes.set(selector + ":" + name, false); return this; },
-    toggleClass(name, enabled) { classes.set(selector + ":" + name, enabled); return this; },
-    hasClass(name) { return classes.get(selector + ":" + name) || false; },
-    prop(name, value) {
-      if (arguments.length === 1) return properties.get(selector + ":" + name);
-      properties.set(selector + ":" + name, value); return this;
-    },
-    attr(name, value) { properties.set(selector + ":" + name, value); return this; },
-    off(name) { events.delete(selector + ":" + name); return this; },
-    on(name, callback) { events.set(selector + ":" + name, callback); return this; },
-  });
-  const context = vm.createContext({
-    window: {}, document: { getElementById: () => audio }, $: ui, console, navigator: { userAgent: "test" },
-    alert: (message) => alerts.push(message),
-    localStorage: { getItem: (key) => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+  let sync;
+  class Player {
+    constructor(_, cfg) { this.cfg = cfg; this.time = cfg.playerVars.start; players.push(this); }
+    ready() { this.cfg.events.onReady({target: this}); }
+    state(data) { this.playState = data; this.cfg.events.onStateChange({target: this, data}); }
+    fail(data) { this.cfg.events.onError({target: this, data}); }
+    getCurrentTime() { return this.time; }
+    getPlayerState() { return this.playState; }
+    isMuted() { return Boolean(this.muted); }
+    playVideo() { this.state(1); }
+    mute() { this.muted = true; }
+    unMute() { this.muted = false; }
+    seekTo(t) { this.time = t; }
+    destroy() { this.destroyed = true; }
+  }
+  const ctx = vm.createContext({
+    window: { YT: { Player, PlayerState: { PLAYING: 1, ENDED: 0 } } },
+    document: { createElement: () => ({}) }, location: { origin: "http://localhost" }, $: ui, console,
+    localStorage: { getItem: (k) => storage.get(k), setItem: (k, v) => storage.set(k, v) },
     fetch: async () => ({ ok: true, json: async () => bible }),
-    setTimeout: (callback) => { timers.push(callback); return timers.length; }, clearTimeout() {},
+    clearTimeout() {}, setTimeout() { return 1; },
+    clearInterval() {}, setInterval(fn) { sync = fn; return 1; },
   });
-  vm.runInContext(source.slice(0, boot) +
-    "window.playbackTest = { openBibleModal, playGoodtvDayQueue, resetGoodtvForDayChange, goodtvDayRuntime, bindGoodtvControls, toggleGoodtvPanel, closeBibleModal }; })();", context);
-  const api = context.window.playbackTest;
-  const state = { PLAN: [{ readings }], selectedDay: 1, cycle: 1, days: 1 };
-  api.bindGoodtvControls(state);
-  return {
-    ...api, state, played, alerts, text, storage, audio, properties, positions,
-    openBibleModal: (token) => api.openBibleModal(token, state),
+  vm.runInContext(fixture, ctx);
+  const state = { PLAN: [{readings}], selectedDay: 1, cycle: 1, days: 365 };
+  ctx.bindGoodtvControls(state);
+  return { ctx, state, players, storage, uiValues, current: () => players.at(-1),
+    open: (token) => ctx.openBibleModal(token, state),
     click: () => events.get("#goodtv-play:click")(),
     repeat: () => events.get("#goodtv-repeat:click")(),
-    loads: () => loads,
-    emit(name) { for (const callback of listeners.get(name) || []) callback(); },
-    async ended() {
-      // HTML audio loops internally without dispatching ended while loop is enabled.
-      if (audio.loop && audio.src && !audio.paused) {
-        audio.currentTime = 0;
-        await audio.play();
-        return;
-      }
-      audio.paused = true;
-      for (const callback of listeners.get("ended") || []) callback();
-      while (timers.length) timers.shift()();
-      await new Promise(setImmediate);
-    },
-    chapters() { return played.map((url) => url.split("/").slice(-2).join("/")); },
+    tick: () => sync(),
+    async end() { const player = players.at(-1); player.ready(); player.state(1); player.state(0); await new Promise(setImmediate); },
   };
 }
 
-for (const [label, token, expected] of [
-  ["first", "창1", ["1/001.mp3", "40/001.mp3", "15/001.mp3", "44/001.mp3"]],
-  ["middle", "스1", ["15/001.mp3", "44/001.mp3"]],
-  ["last", "행1", ["44/001.mp3"]],
-]) {
-  test(label + " selection plays only through the end of its day", async () => {
-    const h = setup();
-    await h.openBibleModal(token);
-    await h.playGoodtvDayQueue(h.state);
-    for (let i = 0; i < expected.length; i++) await h.ended();
-    assert.deepEqual(h.chapters(), expected);
-    assert.equal(h.goodtvDayRuntime.playing, false);
-    assert.match(h.text.get("#goodtv-day-status"), label === "first" ? /전체 분량 재생 완료/ : /남은 분량을 모두 들었습니다/);
-    const progress = JSON.parse(h.storage.get("bibleRead:progress:v2") || "{}");
-    assert.equal(progress.cycles?.["1"]?.completed?.["1"] === true, label === "first");
-  });
-}
-
-test("a multi-chapter selection keeps chapter and book order", async () => {
-  const h = setup(["창1", "출11,12:1-28", "눅14"]);
-  await h.openBibleModal("출11,12:1-28");
-  await h.playGoodtvDayQueue(h.state);
-  await h.ended();
-  await h.ended();
-  await h.ended();
-  assert.deepEqual(h.chapters(), ["2/011.mp3", "2/012.mp3", "42/014.mp3"]);
-});
-
-test("verse selections distinguish repeated chapters and use chapter audio", async () => {
-  const h = setup(["눅1:1-38", "눅1:39-80", "욥14"]);
-  await h.openBibleModal("눅1:39-80");
-  await h.playGoodtvDayQueue(h.state);
-  assert.equal(h.goodtvDayRuntime.queue.length, 2);
-  assert.equal(h.goodtvDayRuntime.queue[0].token, "눅1:39-80");
-  await h.ended();
-  await h.ended();
-  assert.deepEqual(h.chapters(), ["42/001.mp3", "18/014.mp3"]);
-});
-
-test("restarting uses the frozen selection range", async () => {
-  const h = setup();
-  await h.openBibleModal("마1");
-  await h.playGoodtvDayQueue(h.state);
-  await h.ended();
-  await h.playGoodtvDayQueue(h.state);
-  await h.ended();
-  await h.ended();
-  assert.deepEqual(h.chapters(), ["40/001.mp3", "15/001.mp3", "40/001.mp3", "15/001.mp3", "44/001.mp3"]);
-});
-
-test("missing or stale selections never restart from the first chapter", async () => {
-  for (const token of [null, "창2"]) {
-    const h = setup();
-    if (token) await h.openBibleModal(token);
-    await h.playGoodtvDayQueue(h.state);
-    assert.deepEqual(h.played, []);
-    assert.equal(h.alerts.length, 1);
+test("365일 배정은 날짜 순서대로 구약 1독, 시편과 신약 2독을 정확히 채운다", async () => {
+  const {ctx} = setup();
+  const idx = ctx.buildBibleIndex(bible.Bible);
+  const all = new Map();
+  const videos = new Set();
+  let slots = 0, clips = 0;
+  assert.equal(plan.length, 365);
+  for (const [i, day] of plan.entries()) {
+    const date = new Date(Date.UTC(2025, 0, i + 1)).toISOString().slice(5, 10);
+    assert.equal(day.date, date);
+    assert.equal(day.day, i + 1);
+    assert.equal(day.readings.length, 4);
+    slots += day.readings.length;
+    const queue = await ctx.buildGoodtvDayQueue({PLAN:plan,selectedDay:i+1});
+    for (const item of queue) {
+      const key = item.bookNum + ":" + item.chapter;
+      const verses = idx.bcToVerses.get(key);
+      const clip = ctx.chapterClip(item);
+      assert.ok(clip && clip.startSeconds < clip.endSeconds, item.token);
+      videos.add(clip.videoId);
+      assert.ok(item.vStart == null || (item.vStart >= 1 && item.vEnd <= verses.at(-1).end), item.token);
+      const selected = ctx.versesInRange(verses, item.vStart, item.vEnd);
+      assert.ok(selected.length, item.token);
+      for (const v of selected) {
+        const ref = key + ":" + v.p;
+        all.set(ref, (all.get(ref) || 0) + 1);
+      }
+      clips++;
+    }
+  }
+  assert.equal(slots, 1460);
+  assert.equal(clips, 1623);
+  assert.equal(videos.size, 66);
+  assert.equal(all.size, 31088);
+  for (const v of bible.Bible) {
+    const key = [v.book, v.chapter, v.paragraph].join(":");
+    assert.equal(all.get(key), v.book === 19 || v.book >= 40 ? 2 : 1, key);
   }
 });
 
-test("changing days stops the old queue and requires a fresh selection", async () => {
-  const h = setup();
-  await h.openBibleModal("스1");
-  await h.playGoodtvDayQueue(h.state);
-  h.state.PLAN.push(plan[1]);
-  h.state.selectedDay = 2;
-  h.resetGoodtvForDayChange();
-  await h.ended();
-  await h.playGoodtvDayQueue(h.state);
-  assert.deepEqual(h.chapters(), ["15/001.mp3"]);
-  assert.equal(h.goodtvDayRuntime.playing, false);
-  assert.equal(h.alerts.length, 1);
+test("검증한 개역개정 본문, 절 번호, 합절이 보존된다", () => {
+  const hash = createHash("sha256");
+  for (const v of bible.Bible) {
+    const text = v.sentence.replace(/<[^>]+>/g, "").replace(/[^\p{L}\p{N}]/gu, "");
+    hash.update([v.book,v.chapter,v.paragraph,v.paragraphEnd ?? v.paragraph,text].join("|")+"\n");
+  }
+  assert.equal(hash.digest("hex"), "a787f9df2d257aa55ab1539e44b54a427b9c920764b2074d4400697782110a8c");
 });
 
-
-test("a single button starts the selected range and pauses/resumes without seeking", async () => {
-  const h = setup();
-  await h.openBibleModal("스1");
-  assert.equal(h.text.get("#goodtv-play-range"), "스1 → 행1까지 이어서 재생");
-  assert.deepEqual(h.played, []);
-  await h.click();
-  assert.deepEqual(h.chapters(), ["15/001.mp3"]);
-  assert.equal(h.text.get("#goodtv-play"), "❚❚ 일시정지");
-  h.audio.currentTime = 47.5;
-  const loads = h.loads();
-  await h.click();
-  assert.equal(h.audio.paused, true);
-  assert.equal(h.audio.currentTime, 47.5);
-  assert.equal(h.goodtvDayRuntime.playing, true);
-  assert.equal(h.text.get("#goodtv-play"), "▶ 재생");
-  await h.click();
-  assert.equal(h.audio.currentTime, 47.5);
-  assert.equal(h.positions.at(-1), 47.5);
-  assert.equal(h.loads(), loads);
-  await h.ended();
-  assert.equal(h.chapters().at(-1), "44/001.mp3");
-  await h.ended();
-  assert.equal(h.goodtvDayRuntime.playing, false);
-  assert.equal(h.text.get("#goodtv-play"), "▶ 재생");
+test("날마다성경 고유 분량과 장 경계 양쪽의 절 범위를 지킨다", async () => {
+  const {ctx} = setup();
+  assert.deepEqual(plan[202].readings, ["삿5","행9","렘18","막4"]);
+  assert.equal(plan[58].readings[0], "출11,12:1-28");
+  assert.equal(plan[59].readings[0], "출12:29-51");
+  assert.equal(plan[219].readings[2], "렘36-37");
+  const queue = await ctx.buildGoodtvDayQueue({PLAN:plan,selectedDay:131});
+  assert.deepEqual(Array.from(queue.filter(v=>v.short==="사"), v=>[v.chapter,v.vStart,v.vEnd]), [[9,8,21],[10,1,4]]);
+  assert.deepEqual(plan[338].readings, ["대하5,6:1-11","요일4","나3","눅19"]);
 });
 
-test("range preview changes with selection, including a single last chapter", async () => {
-  const h = setup();
-  await h.openBibleModal("마1");
-  assert.equal(h.text.get("#goodtv-play-range"), "마1 → 행1까지 이어서 재생");
-  await h.openBibleModal("행1");
-  assert.equal(h.text.get("#goodtv-play-range"), "행1 재생");
-  await h.click();
-  assert.deepEqual(h.chapters(), ["44/001.mp3"]);
+for (const [token, count] of [["창1",4],["스1",2],["행1",1]]) {
+  test(token+"부터 그날 끝까지 듣고, 전체 분량만 자동 완료한다", async () => {
+    const h = setup(); await h.open(token); await h.click();
+    for (let i=0;i<count;i++) await h.end();
+    assert.equal(h.players.length,count);
+    assert.match(h.uiValues.get("#goodtv-day-status"),/재생 완료/);
+    const done = JSON.parse(h.storage.get("bibleRead:progress:v2") || "{}").cycles?.["1"]?.completed?.["1"];
+    assert.equal(Boolean(done),count===4);
+    await h.click();
+    assert.equal(h.current().cfg.videoId,h.players[0].cfg.videoId);
+  });
+}
+
+test("하나의 영상에서 다음 장으로 넘어갈 때 화면 본문과 듣기 링크도 갱신된다", async () => {
+  const h=setup(["창1-2","마1"]); await h.open("창1-2"); await h.click();
+  const player=h.current(); player.ready(); player.state(1); player.time=500; h.tick();
+  await new Promise(setImmediate);
+  assert.equal(h.uiValues.get("#bible-modal-title"),"창2");
+  assert.match(h.uiValues.get("#goodtv-official:href"),/\/1\/2$/);
 });
 
-test("panel toggles preserve a paused track and the range", async () => {
-  const h = setup();
-  await h.openBibleModal("스1");
-  await h.click();
-  h.audio.currentTime = 32;
-  await h.click();
-  const loads = h.loads();
-  await h.toggleGoodtvPanel();
-  await h.toggleGoodtvPanel();
-  await h.click();
-  assert.equal(h.positions.at(-1), 32);
-  assert.equal(h.loads(), loads);
-  assert.equal(h.text.get("#goodtv-play-range"), "스1 → 행1까지 이어서 재생");
+test("오류 5는 한 번만 무음으로 다시 연 뒤 선택한 장으로 이동한다",async()=>{
+  const h=setup(); await h.open("마1"); await h.click(); h.current().fail(5);
+  await new Promise(setImmediate); const p=h.current(); assert.equal(p.cfg.playerVars.start,0);
+  p.ready(); assert.equal(p.muted,true); h.tick(); assert.equal(p.muted,false);
+  p.fail(5); assert.equal(h.players.length,2); assert.match(h.uiValues.get("#goodtv-day-status"),/링크/);
 });
 
-test("audio failure can be retried with the same button", async () => {
-  const h = setup();
-  await h.openBibleModal("스1");
-  await h.click();
-  h.emit("error");
-  assert.equal(h.goodtvDayRuntime.playing, false);
-  assert.equal(h.text.get("#goodtv-play"), "▶ 재생");
-  await h.click();
-  await h.ended();
-  assert.equal(h.chapters().at(-1), "44/001.mp3");
+test("닫기나 날짜 전환 뒤 이전 재생 이벤트는 다음 장을 열 수 없다",async()=>{
+  const h=setup(); await h.open("창1"); await h.click(); const p=h.current(); p.ready();p.state(1);
+  h.ctx.closeBibleModal(); p.state(0); assert.equal(h.players.length,1);
+  await h.open("마1");await h.click(); const p2=h.current();p2.ready();p2.state(1);
+  h.ctx.resetGoodtvStateKeepPanel();p2.state(0);assert.equal(h.players.length,2);
 });
 
-test("closing while paused clears playback and the range", async () => {
-  const h = setup();
-  await h.openBibleModal("스1");
-  await h.click();
-  h.audio.currentTime = 32;
-  await h.click();
-  h.closeBibleModal();
-  assert.equal(h.goodtvDayRuntime.playing, false);
-  assert.equal(h.text.get("#goodtv-play-range"), "");
-  assert.equal(h.audio.src, "");
+test("한 장 반복과 반복 해제, 일시정지 위치를 유지한다",async()=>{
+  const h=setup(); await h.open("스1"); await h.click(); const p=h.current();p.ready();p.state(2);
+  p.time=p.cfg.playerVars.start+15;h.repeat();await new Promise(setImmediate);
+  assert.equal(h.current().cfg.playerVars.start,p.time);assert.equal(h.current().cfg.playerVars.autoplay,0);
+  await h.end();assert.equal(h.current().cfg.videoId,p.cfg.videoId);
+  h.repeat();await new Promise(setImmediate);await h.end();assert.notEqual(h.current().cfg.videoId,p.cfg.videoId);
 });
 
-test("audio panel contains exactly one play control and a range below it", () => {
-  const html = fs.readFileSync(__dirname + "/index.html", "utf8");
-  assert.equal((html.match(/id="goodtv-play"/g) || []).length, 1);
-  assert.equal(html.includes('id="goodtv-play-day"'), false);
-  assert.ok(html.indexOf('id="goodtv-play-range"') > html.indexOf('id="goodtv-play"'));
-});
-
-
-test("rapid clicks start only one queue", async () => {
-  const h = setup();
-  await h.openBibleModal("스1");
-  await Promise.all([h.click(), h.click()]);
-  assert.deepEqual(h.chapters(), ["15/001.mp3"]);
-  assert.equal(h.properties.get("#goodtv-play:disabled"), false);
-});
-
-test("a late resume result cannot restore playback after closing", async () => {
-  const h = setup();
-  await h.openBibleModal("스1");
-  await h.click();
-  await h.click();
-  let finish;
-  h.audio.play = () => new Promise((resolve) => { finish = resolve; });
-  const resume = h.click();
-  h.closeBibleModal();
-  finish();
-  await resume;
-  assert.equal(h.goodtvDayRuntime.playing, false);
-  assert.equal(h.text.get("#goodtv-play"), "▶ 재생");
-  assert.equal(h.properties.get("#goodtv-play:disabled"), false);
-});
-
-test("a late resume failure cannot stop a newly selected chapter", async () => {
-  const h = setup();
-  await h.openBibleModal("스1");
-  await h.click();
-  await h.click();
-  const play = h.audio.play;
-  let fail;
-  h.audio.play = () => new Promise((resolve, reject) => { fail = reject; });
-  const resume = h.click();
-  await h.openBibleModal("행1");
-  h.audio.play = play;
-  await h.click();
-  fail(new Error("old resume canceled"));
-  await resume;
-  assert.equal(h.goodtvDayRuntime.playing, true);
-  assert.equal(h.chapters().at(-1), "44/001.mp3");
-  assert.equal(h.text.get("#goodtv-play"), "❚❚ 일시정지");
-  assert.equal(h.text.get("#goodtv-play-range"), "행1 재생");
-});
-
-
-test("repeat keeps the current chapter and disabling it advances to the next", async () => {
-  const h = setup();
-  await h.openBibleModal("스1");
-  assert.equal(h.goodtvDayRuntime.repeat, false);
-  h.repeat();
-  assert.equal(h.properties.get("#goodtv-repeat:aria-pressed"), "true");
-  assert.match(h.text.get("#goodtv-play-range"), /스1 → 행1.*스1 한 장 반복/);
-  await h.click();
-  await h.ended();
-  await h.ended();
-  assert.deepEqual(h.chapters(), ["15/001.mp3", "15/001.mp3", "15/001.mp3"]);
-  assert.equal(h.audio.loop, true);
-  assert.equal(h.goodtvDayRuntime.idx, 0);
-  assert.equal(h.storage.has("bibleRead:progress:v2"), false);
-  h.repeat();
-  assert.equal(h.properties.get("#goodtv-repeat:aria-pressed"), "false");
-  assert.equal(h.text.get("#goodtv-play-range"), "스1 → 행1까지 이어서 재생");
-  await h.ended();
-  await h.ended();
-  assert.deepEqual(h.chapters(), ["15/001.mp3", "15/001.mp3", "15/001.mp3", "44/001.mp3"]);
-  assert.equal(h.audio.loop, false);
-  assert.equal(h.goodtvDayRuntime.playing, false);
-});
-
-test("repeat toggled while paused preserves playback position", async () => {
-  const h = setup();
-  await h.openBibleModal("스1");
-  await h.click();
-  h.audio.currentTime = 41;
-  await h.click();
-  const loads = h.loads();
-  h.repeat();
-  assert.equal(h.audio.paused, true);
-  assert.equal(h.audio.currentTime, 41);
-  assert.equal(h.loads(), loads);
-  await h.click();
-  assert.equal(h.positions.at(-1), 41);
-  await h.ended();
-  await h.ended();
-  assert.equal(h.chapters().at(-1), "15/001.mp3");
-  assert.match(h.text.get("#goodtv-play-range"), /스1 → 행1.*스1 한 장 반복/);
-});
-
-test("enabling repeat on the last track repeats that track instead of returning to the selection", async () => {
-  const h = setup();
-  await h.openBibleModal("스1");
-  await h.click();
-  await h.ended();
-  h.repeat();
-  await h.ended();
-  assert.deepEqual(h.chapters(), ["15/001.mp3", "44/001.mp3", "44/001.mp3"]);
-  assert.match(h.text.get("#goodtv-play-range"), /행1 한 장 반복/);
-  h.repeat();
-  await h.ended();
-  assert.equal(h.goodtvDayRuntime.playing, false);
-});
-
-test("repeat can replay a completed range instead of only the last chapter", async () => {
-  const h = setup();
-  await h.openBibleModal("스1");
-  await h.click();
-  await h.ended();
-  await h.ended();
-  h.repeat();
-  assert.deepEqual(h.chapters(), ["15/001.mp3", "44/001.mp3"]);
-  await h.click();
-  assert.equal(h.chapters().at(-1), "15/001.mp3");
-});
-
-test("single-chapter repeat starts from zero without reloading and stops when disabled", async () => {
-  const h = setup();
-  await h.openBibleModal("행1");
-  h.repeat();
-  await h.click();
-  h.audio.currentTime = 120;
-  const loads = h.loads();
-  await h.ended();
-  assert.equal(h.loads(), loads);
-  assert.deepEqual(h.chapters(), ["44/001.mp3", "44/001.mp3"]);
-  assert.equal(h.positions.at(-1), 0);
-  h.repeat();
-  await h.ended();
-  assert.equal(h.goodtvDayRuntime.playing, false);
-});
-
-test("repeating the first chapter cannot complete a Day until all chapters finish", async () => {
-  const h = setup();
-  await h.openBibleModal("창1");
-  h.repeat();
-  await h.click();
-  for (let i = 0; i < 4; i++) await h.ended();
-  assert.equal(h.storage.has("bibleRead:progress:v2"), false);
-  assert.equal(h.goodtvDayRuntime.playing, true);
-  assert.deepEqual(h.chapters(), Array(5).fill("1/001.mp3"));
-  h.repeat();
-  for (let i = 0; i < 4; i++) await h.ended();
-  assert.equal(JSON.parse(h.storage.get("bibleRead:progress:v2")).cycles["1"].completed["1"], true);
-  assert.equal(h.goodtvDayRuntime.playing, false);
-  assert.deepEqual(h.chapters().slice(-3), ["40/001.mp3", "15/001.mp3", "44/001.mp3"]);
-});
-
-test("a new Day replaces the frozen range and closing cancels repeat playback", async () => {
-  const h = setup();
-  await h.openBibleModal("스1");
-  h.repeat();
-  await h.click();
-  h.state.PLAN.push(plan[1]);
-  h.state.selectedDay = 2;
-  h.resetGoodtvForDayChange();
-  await h.openBibleModal("행2");
-  await h.click();
-  await h.ended();
-  assert.deepEqual(h.chapters(), ["15/001.mp3", "44/002.mp3", "44/002.mp3"]);
-  h.closeBibleModal();
-  await h.ended();
-  assert.equal(h.goodtvDayRuntime.queue.length, 0);
-  assert.equal(h.goodtvDayRuntime.playing, false);
-  assert.equal(h.played.length, 3);
-});
-
-test("partial completion preserves an existing manual Day completion", async () => {
-  const h = setup();
-  h.storage.set("bibleRead:progress:v2", JSON.stringify({ cycles: { "1": { completed: { "1": true } } } }));
-  await h.openBibleModal("행1");
-  await h.click();
-  await h.ended();
-  assert.equal(JSON.parse(h.storage.get("bibleRead:progress:v2")).cycles["1"].completed["1"], true);
-});
-
-test("repeat is a separate toggle with an accessible default-off state", () => {
-  const html = fs.readFileSync(__dirname + "/index.html", "utf8");
-  const toggle = html.match(/<button[^>]*id="goodtv-repeat"[^>]*>/)?.[0] || "";
-  assert.equal(toggle.includes('aria-pressed="false"'), true);
-  assert.equal(toggle.includes('type="button"'), true);
-  assert.equal(html.includes('aria-label="현재 장 반복"'), true);
-  assert.equal(html.includes("🔁 한 장 반복"), true);
+test("절 분할은 동일한 장에서도 정확한 시작 위치를 선택하며 기존 수동 완료를 보존한다",async()=>{
+  const h=setup(["눅1:1-38","눅1:39-80"]);
+  h.storage.set("bibleRead:progress:v2",JSON.stringify({cycles:{"1":{completed:{"1":true}}}}));
+  await h.open("눅1:39-80");await h.click();await h.end();
+  assert.equal(h.players.length,1);
+  assert.equal(JSON.parse(h.storage.get("bibleRead:progress:v2")).cycles["1"].completed["1"],true);
 });

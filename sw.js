@@ -1,4 +1,4 @@
-const CACHE_NAME = "jshalom-app";
+const CACHE_NAME = "jshalom-app-v2";
 const CORE = [
   "/",
   "/index.html",
@@ -15,6 +15,7 @@ const CORE = [
   "/bible-read/",
   "/bible-read/index.html",
   "/bible-read/app.js",
+  "/bible-read/goodtv-chapters.js",
   "/bible-read/data.json",
   "/prayer/app.js",
   "/prayer/index.html",
@@ -53,16 +54,11 @@ self.addEventListener("fetch", (e) => {
 
   const req = e.request;
 
-  // HTML / JS / JSON → network-first
-  if (
-    req.destination === "audio" ||
-    req.url.includes("/online_bible/goodtvbible/Revision/") ||
-    req.url.endsWith(".mp3")
-  ) {
-    e.respondWith(fetch(req));
-    return;
-  }
+  if (req.method !== "GET" || req.headers.has("range") ||
+      req.destination === "audio" || req.destination === "video" ||
+      /(^|\.)(youtube\.com|youtube-nocookie\.com|googlevideo\.com|ytimg\.com)$/.test(new URL(req.url).hostname)) return;
 
+  // HTML / JS / JSON → network-first
   if (
     req.mode === "navigate" ||
     req.destination === "script" ||
