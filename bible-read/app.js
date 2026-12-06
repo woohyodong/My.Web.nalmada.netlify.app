@@ -55,6 +55,7 @@
   let timer = null;
   let readyTimer = null;
   let playerApi = null;
+  let playerEvents = null;
 
   const chapterClip = (item) => {
     const book = GOODTV_CHAPTERS[item.bookNum];
@@ -90,11 +91,16 @@
     return playerApi;
   };
 
-  const stopPlayer = () => {
+  const resetPlayerEvents = () => {
+    playerEvents = null;
     session++;
     clearTimeout(readyTimer);
     clearInterval(timer);
     timer = null;
+  };
+
+  const stopPlayer = () => {
+    resetPlayerEvents();
     if (player) player.destroy();
     player = null;
     qs("#goodtv-player-wrap").empty().addClass("hidden");
@@ -129,8 +135,9 @@
     qs("#goodtv-play").prop("disabled", true).removeClass("hidden");
   };
 
-  const playSelection = async (state, resumeAt = null, autoplay = true, recoverSeek = false, keepMuted = false) => {
-    stopPlayer();
+  const playSelection = async (state, { resumeAt = null, autoplay = true, reuse = false, attempt = 0, keepMuted = false } = {}) => {
+    if (reuse && player) resetPlayerEvents();
+    else stopPlayer();
     const active = session;
     const first = queue[position];
     if (!first) return;
@@ -166,17 +173,32 @@
     try {
       const yt = await loadPlayerApi();
       if (session !== active) return;
-      const host = document.createElement("div");
-      qs("#goodtv-player-wrap").removeClass("hidden").append(host);
+      const recoverSeek = attempt > 0;
       qs("#goodtv-play").addClass("hidden");
       let started = false;
       let seekingStart = recoverSeek;
+      let seekSent = false;
+      let lastTime = start;
+      const retry = () => {
+        if (active !== session) return;
+        if (attempt >= 2) { fail(); return; }
+        const muted = seekingStart ? keepMuted : Boolean(player?.isMuted());
+        const resume = lastTime;
+        stopPlayer();
+        const pending = session;
+        qs("#goodtv-day-status").text("영상을 다시 연결하는 중…");
+        readyTimer = setTimeout(() => {
+          if (session === pending) playSelection(state, {
+            resumeAt: resume, autoplay, attempt: attempt + 1, keepMuted: muted,
+          });
+        }, attempt === 0 ? 350 : 1200);
+      };
       const finish = () => {
         if (session !== active) return;
         if (position < last) wholeDay = false;
         if (!repeat) position = last + 1;
         if (position < queue.length) {
-          playSelection(state);
+          playSelection(state, { reuse: true });
           return;
         }
         stopPlayer();
@@ -190,15 +212,24 @@
         if (session !== active || !player || !started) return;
         const time = player.getCurrentTime();
         if (seekingStart) {
-          if (time < start) return;
+          // 첫 PLAYING 직후에는 아직 디코딩이 준비되지 않았을 수 있다.
+          if (!seekSent) {
+            if (time < 0.8) return;
+            seekSent = true;
+            player.seekTo(start, true);
+            return;
+          }
+          if (time < start || player.getPlayerState() !== yt.PlayerState.PLAYING) return;
+          clearTimeout(readyTimer);
           seekingStart = false;
           if (!keepMuted) player.unMute();
         }
         // seekTo 이후에도 선택한 마지막 장의 끝을 지킨다.
-        if (recoverSeek && time >= end) {
+        if (time >= end) {
           finish();
           return;
         }
+        if (time >= start) lastTime = time;
         let index = firstIndex;
         while (index < last && time >= chapterClip(queue[index + 1]).startSeconds) index++;
         if (index === position) return;
@@ -208,46 +239,65 @@
         const item = queue[position];
         renderBibleModalForChapter(item);
       };
-      readyTimer = setTimeout(fail, 15000);
+      const handlers = {
+        onReady: () => {
+          clearTimeout(readyTimer);
+          showPosition();
+          timer = setInterval(sync, recoverSeek ? 100 : 250);
+          if (recoverSeek) player.mute();
+          if (qs("#goodtv-audio-panel").hasClass("hidden")) player.pauseVideo?.();
+          else if (recoverSeek && autoplay) {
+            readyTimer = setTimeout(retry, 20000);
+            player.playVideo();
+          }
+        },
+        onAutoplayBlocked: () => {
+          clearTimeout(readyTimer);
+          qs("#goodtv-day-status").text("영상의 ▶ 버튼을 눌러 주세요.");
+        },
+        onError: (event) => {
+          if (event.data === 5) retry();
+          else fail();
+        },
+        onStateChange: (event) => {
+          if (event.data === yt.PlayerState.PLAYING) {
+            const id = player.getVideoData?.()?.video_id;
+            if (id && id !== clip.videoId) return;
+            started = true;
+            clearTimeout(readyTimer);
+            if (seekingStart) readyTimer = setTimeout(retry, 20000);
+            showPosition();
+          } else if (event.data === yt.PlayerState.PAUSED) {
+            clearTimeout(readyTimer);
+          } else if (event.data === yt.PlayerState.ENDED && started) {
+            if (seekingStart) retry();
+            else finish();
+          }
+        },
+      };
+      playerEvents = handlers;
+      if (reuse && player) {
+        // 다음 권은 이미 재생된 iframe에서 연다. 이전 영상의 늦은 종료는 started가 걸러낸다.
+        handlers.onReady();
+        readyTimer = setTimeout(retry, 20000);
+        player.loadVideoById({ videoId: clip.videoId, startSeconds: start, endSeconds: end });
+        return;
+      }
+
+      const host = document.createElement("div");
+      qs("#goodtv-player-wrap").removeClass("hidden").append(host);
+      const events = {};
+      for (const name of Object.keys(handlers)) {
+        events[name] = (event) => {
+          if (event.target === player) playerEvents?.[name](event);
+        };
+      }
+      readyTimer = setTimeout(retry, 20000);
       player = new yt.Player(host, {
         host: "https://www.youtube-nocookie.com",
         width: "100%", height: "210", videoId: clip.videoId,
         playerVars: { start: recoverSeek ? 0 : start, end, autoplay: autoplay && !recoverSeek ? 1 : 0, playsinline: 1, origin: location.origin },
-        events: {
-          onReady: () => {
-            if (session !== active) return;
-            clearTimeout(readyTimer);
-            showPosition();
-            timer = setInterval(sync, recoverSeek ? 100 : 350);
-            if (recoverSeek) player.mute();
-            if (qs("#goodtv-audio-panel").hasClass("hidden")) player.pauseVideo?.();
-            else if (recoverSeek && autoplay) player.playVideo();
-          },
-          onAutoplayBlocked: () => {
-            if (session === active) qs("#goodtv-day-status").text("영상의 ▶ 버튼을 눌러 주세요.");
-          },
-          onError: (event) => {
-            if (session !== active) return;
-            // 일부 긴 영상은 지정 시각에서 처음 열 때 HTML5 오류 5를 반환한다.
-            if (event.data === 5 && !started && !recoverSeek && start > 0) {
-              playSelection(state, start, autoplay, true, event.target.isMuted());
-            } else {
-              fail();
-            }
-          },
-          onStateChange: (event) => {
-            if (session !== active) return;
-            if (event.data === yt.PlayerState.PLAYING) {
-              if (seekingStart && !started) player.seekTo(start, true);
-              started = true;
-              showPosition();
-              return;
-            }
-            if (event.data !== yt.PlayerState.ENDED || !started) return;
-            if (seekingStart) fail();
-            else finish();
-          },
-        },
+        events,
       });
     } catch (_) { fail(); }
   };
@@ -257,7 +307,7 @@
     qs("#goodtv-repeat").on("click", () => {
       repeat = !repeat;
       qs("#goodtv-repeat").attr("aria-pressed", String(repeat)).toggleClass("bg-blue-100 dark:bg-blue-900", repeat);
-      if (player) playSelection(state, player.getCurrentTime?.(), player.getPlayerState?.() !== 2);
+      if (player) playSelection(state, { resumeAt: player.getCurrentTime?.(), autoplay: player.getPlayerState?.() !== 2 });
     });
   };
 

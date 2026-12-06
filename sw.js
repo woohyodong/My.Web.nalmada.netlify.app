@@ -1,4 +1,4 @@
-const CACHE_NAME = "jshalom-app-v2";
+const CACHE_NAME = "jshalom-app-v3";
 const CORE = [
   "/",
   "/index.html",

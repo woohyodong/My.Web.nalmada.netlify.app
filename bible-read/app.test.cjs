@@ -38,9 +38,21 @@ function setup(readings = plan[0].readings) {
     return view;
   };
   let sync;
+  const loads = [], timeouts = new Map();
+  let clockId = 0;
   class Player {
-    constructor(_, cfg) { this.cfg = cfg; this.time = cfg.playerVars.start; players.push(this); }
-    ready() { this.cfg.events.onReady({target: this}); }
+    constructor(_, cfg) { this.cfg = cfg; this.time = cfg.playerVars.start; players.push(this); loads.push(cfg.videoId); }
+    ready() {
+      if (this.initialized) return;
+      this.initialized = true;
+      this.cfg.events.onReady({target:this});
+    }
+    loadVideoById({videoId,startSeconds,endSeconds}) {
+      this.time = startSeconds;
+      this.end = endSeconds;
+      loads.push(videoId);
+    }
+    getVideoData() { return {video_id: loads.at(-1)}; }
     state(data) { this.playState = data; this.cfg.events.onStateChange({target: this, data}); }
     fail(data) { this.cfg.events.onError({target: this, data}); }
     getCurrentTime() { return this.time; }
@@ -57,13 +69,19 @@ function setup(readings = plan[0].readings) {
     document: { createElement: () => ({}) }, location: { origin: "http://localhost" }, $: ui, console,
     localStorage: { getItem: (k) => storage.get(k), setItem: (k, v) => storage.set(k, v) },
     fetch: async () => ({ ok: true, json: async () => bible }),
-    clearTimeout() {}, setTimeout() { return 1; },
+    clearTimeout(id) { timeouts.delete(id); },
+    setTimeout(fn, ms) { timeouts.set(++clockId, {fn, ms}); return clockId; },
     clearInterval() {}, setInterval(fn) { sync = fn; return 1; },
   });
   vm.runInContext(fixture, ctx);
   const state = { PLAN: [{readings}], selectedDay: 1, cycle: 1, days: 365 };
   ctx.bindGoodtvControls(state);
-  return { ctx, state, players, storage, uiValues, current: () => players.at(-1),
+  return { ctx, state, players, loads, storage, uiValues,
+    async retry() {
+      const task = [...timeouts.entries()].find(([,v]) => v.ms < 2000);
+      if (!task) return;
+      timeouts.delete(task[0]); task[1].fn(); await new Promise(setImmediate);
+    }, current: () => players.at(-1),
     open: (token) => ctx.openBibleModal(token, state),
     click: () => events.get("#goodtv-play:click")(),
     repeat: () => events.get("#goodtv-repeat:click")(),
@@ -136,7 +154,8 @@ for (const [token, count] of [["창1",4],["스1",2],["행1",1]]) {
   test(token+"부터 그날 끝까지 듣고, 전체 분량만 자동 완료한다", async () => {
     const h = setup(); await h.open(token); await h.click();
     for (let i=0;i<count;i++) await h.end();
-    assert.equal(h.players.length,count);
+    assert.equal(h.loads.length,count);
+    assert.equal(h.players.length,1);
     assert.match(h.uiValues.get("#goodtv-day-status"),/재생 완료/);
     const done = JSON.parse(h.storage.get("bibleRead:progress:v2") || "{}").cycles?.["1"]?.completed?.["1"];
     assert.equal(Boolean(done),count===4);
@@ -147,17 +166,39 @@ for (const [token, count] of [["창1",4],["스1",2],["행1",1]]) {
 
 test("하나의 영상에서 다음 장으로 넘어갈 때 화면 본문과 듣기 링크도 갱신된다", async () => {
   const h=setup(["창1-2","마1"]); await h.open("창1-2"); await h.click();
-  const player=h.current(); player.ready(); player.state(1); player.time=500; h.tick();
+  const player=h.current(); player.ready(); player.state(1); player.time=player.cfg.playerVars.end-1; h.tick();
   await new Promise(setImmediate);
   assert.equal(h.uiValues.get("#bible-modal-title"),"창2");
   assert.match(h.uiValues.get("#goodtv-official:href"),/\/1\/2$/);
 });
 
-test("오류 5는 한 번만 무음으로 다시 연 뒤 선택한 장으로 이동한다",async()=>{
-  const h=setup(); await h.open("마1"); await h.click(); h.current().fail(5);
-  await new Promise(setImmediate); const p=h.current(); assert.equal(p.cfg.playerVars.start,0);
-  p.ready(); assert.equal(p.muted,true); h.tick(); assert.equal(p.muted,false);
-  p.fail(5); assert.equal(h.players.length,2); assert.match(h.uiValues.get("#goodtv-day-status"),/링크/);
+test("권 전환 직후 HTML5 오류가 나면 현재 장부터 다시 연결하고 진도를 유지한다",async()=>{
+  const h=setup(plan[202].readings); await h.open("삿5"); await h.click(); await h.end();
+  const first=h.current(), acts=h.loads.at(-1);
+  first.state(1); first.fail(5); await h.retry();
+  const next=h.current(); assert.notEqual(next,first);
+  assert.equal(next.cfg.videoId,acts); assert.equal(next.cfg.playerVars.start,0);
+  first.state(0); next.ready(); assert.equal(next.muted,true);
+  h.tick(); assert.equal(next.time,0);
+  next.time=1; h.tick(); assert.equal(next.time,2395);
+  h.tick(); assert.equal(next.muted,false); assert.equal(h.storage.size,0);
+  await h.end(); await h.end(); await h.end();
+  assert.equal(JSON.parse(h.storage.get("bibleRead:progress:v2")).cycles["1"].completed["1"],true);
+});
+
+test("복구는 두 번으로 제한하고 모달을 닫으면 예약된 복구도 취소한다",async()=>{
+  const h=setup(); await h.open("창1"); await h.click();
+  for(let i=0;i<3;i++){h.current().fail(5);await h.retry();}
+  assert.equal(h.players.length,3); assert.match(h.uiValues.get("#goodtv-day-status"),/링크/);
+  await h.click(); h.current().fail(5); h.ctx.closeBibleModal(); await h.retry();
+  assert.equal(h.players.length,4); assert.equal(h.storage.size,0);
+});
+
+test("임베드 제한과 삭제된 영상은 재시도 없이 해당 장 링크를 제공한다",async()=>{
+  for(const code of [100,101,150,153]){
+    const h=setup(); await h.open("스1"); await h.click(); h.current().fail(code); await h.retry();
+    assert.equal(h.players.length,1); assert.match(h.uiValues.get("#goodtv-official:href"),/\/15\/1$/);
+  }
 });
 
 test("닫기나 날짜 전환 뒤 이전 재생 이벤트는 다음 장을 열 수 없다",async()=>{
@@ -172,7 +213,7 @@ test("한 장 반복과 반복 해제, 일시정지 위치를 유지한다",asyn
   p.time=p.cfg.playerVars.start+15;h.repeat();await new Promise(setImmediate);
   assert.equal(h.current().cfg.playerVars.start,p.time);assert.equal(h.current().cfg.playerVars.autoplay,0);
   await h.end();assert.equal(h.current().cfg.videoId,p.cfg.videoId);
-  h.repeat();await new Promise(setImmediate);await h.end();assert.notEqual(h.current().cfg.videoId,p.cfg.videoId);
+  h.repeat();await new Promise(setImmediate);await h.end();assert.notEqual(h.loads.at(-1),p.cfg.videoId);
 });
 
 test("절 분할은 동일한 장에서도 정확한 시작 위치를 선택하며 기존 수동 완료를 보존한다",async()=>{
